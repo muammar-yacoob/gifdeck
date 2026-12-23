@@ -1,0 +1,18 @@
+{
+  "cols": 82,
+  "rows": 14,
+  "font_size": 18,
+  "prompt": "~/gifdeck $ ",
+  "steps": [
+    {
+      "cmd": "cat examples/hello.tape.json",
+      "pause": 2.2,
+      "chunk": 2
+    },
+    {
+      "cmd": "./gifdeck examples/hello.tape.json hello.gif",
+      "pause": 2.4
+    }
+  ],
+  "tail": 1.4
+}

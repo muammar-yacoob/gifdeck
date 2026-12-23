@@ -1,0 +1,10 @@
+{
+  "cols": 64,
+  "rows": 10,
+  "font_size": 18,
+  "prompt": "~/gifdeck $ ",
+  "steps": [
+    {"cmd": "python3 -c 'print(\"recorded, not re-enacted\")'", "pause": 1.2}
+  ],
+  "tail": 0.8
+}
