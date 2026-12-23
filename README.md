@@ -79,9 +79,26 @@ Steps take one of three forms:
 | `{"cmd": "..."}` | Types it, runs it, reveals the output |
 | `{"text": "..."}` | Prints a line without running anything |
 | `{"wait": 1.5}` | Sits there with the caret blinking |
+| `{"setup": "..."}` | Runs it and shows nothing |
 
 Plus `pause` (seconds to hold after), `chunk` (output lines revealed per frame)
 and `grep` (keep only matching lines).
+
+`setup` is for putting the machine in the state the demo needs, a file to
+read or something on the clipboard, without the plumbing turning up in the
+recording. Its output is thrown away rather than captured, so a command that
+leaves a daemon behind does not hang the run.
+
+A tape can also carry `env`, merged over the environment for every command.
+`$VAR` in a value expands, so a tape can put its own build on `PATH` without
+anything being installed on the machine doing the recording:
+
+```json
+"env": {"PATH": "$HOME/.local/share/gifdeck-bin:$PATH", "FORCE_COLOR": "1"}
+```
+
+[`examples/cli.tape.json`](examples/cli.tape.json) puts both to work on a
+real CLI.
 
 ## 🖱️ GUI demos
 

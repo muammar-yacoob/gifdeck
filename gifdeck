@@ -111,9 +111,30 @@ def run(tape, out):
     prompt = tape.get("prompt", "$ ")
     cwd = tape.get("cwd") or os.getcwd()
     s.blink(0.7)
+    # Commands inherit this process's environment plus whatever the tape
+    # adds, so a tape can put its own build on PATH rather than needing it
+    # installed. $VAR in a value expands, which is what makes "bin:$PATH"
+    # work.
+    env = dict(os.environ)
+    for key, value in tape.get("env", {}).items():
+        env[key] = os.path.expandvars(str(value))
+
     for step in tape["steps"]:
         if "wait" in step:
             s.blink(step["wait"])
+            continue
+        if "setup" in step:
+            # Runs, shows nothing. For putting the machine in the state the
+            # demo needs (a file to read, something on the clipboard) without
+            # the plumbing turning up in the recording.
+            # Thrown away rather than captured. A setup command shows
+            # nothing either way, and capturing is what hangs the ones that
+            # leave a daemon behind (wl-copy, say): the daemon inherits the
+            # pipes and holds them open long after the command has exited.
+            subprocess.run(["bash", "-lc", step["setup"]], cwd=cwd, text=True,
+                           env=env, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL,
+                           timeout=step.get("timeout", 30))
             continue
         if "text" in step:
             s.lines.extend(str(step["text"]).split("\n"))
@@ -127,9 +148,15 @@ def run(tape, out):
             s.draw(prompt + typed)           # ~12 chars a second
         s.hold(0.45, prompt + typed)
         s.lines.append(prompt + typed)
+        # One stream, not two concatenated. Captured separately, every line
+        # a program sent to stderr lands after everything it sent to stdout,
+        # whatever order they really came in, so a banner on stderr turns up
+        # below the output it was meant to introduce.
         proc = subprocess.run(["bash", "-lc", cmd], cwd=cwd, text=True,
-                              capture_output=True, timeout=step.get("timeout", 120))
-        body = OTHER_ESC.sub("", (proc.stdout or "") + (proc.stderr or ""))
+                              env=env, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT,
+                              timeout=step.get("timeout", 120))
+        body = OTHER_ESC.sub("", proc.stdout or "")
         rows = [r for r in body.rstrip("\n").split("\n")]
         if step.get("grep"):
             keep = re.compile(step["grep"])
