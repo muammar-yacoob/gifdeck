@@ -117,6 +117,13 @@ def run(tape, out):
     # work.
     env = dict(os.environ)
     for key, value in tape.get("env", {}).items():
+        if value is None:
+            # null removes it. Needed when the environment a recording is
+            # started from would change what the command does: running one
+            # inside the Claude app, say, where ANTHROPIC_BASE_URL points
+            # the claude CLI at the app's own proxy.
+            env.pop(key, None)
+            continue
         env[key] = os.path.expandvars(str(value))
 
     for step in tape["steps"]:
