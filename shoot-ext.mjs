@@ -115,11 +115,17 @@ if (plan.storage) {
   // What it then draws is its real UI over that data.
   await page.evaluate((data) => chrome.storage.local.set(data), plan.storage);
 }
+if (plan.syncStorage) {
+  // Same, for extensions that keep their settings in sync storage. Seeding the
+  // starting state matters when the thing being demonstrated is a change: an
+  // extension that is on by default has nothing to show you turning on.
+  await page.evaluate((data) => chrome.storage.sync.set(data), plan.syncStorage);
+}
 // Some popups refresh from a backend on open and fall back to a signed-out
 // view. With offline set, the cached state they were seeded with is what
 // stays on screen.
 if (plan.offline) await context.setOffline(true);
-if ((site || plan.storage) && page !== site) {
+if ((site || plan.storage || plan.syncStorage) && page !== site) {
   if (site) await site.bringToFront();
   await page.reload({ waitUntil: "domcontentloaded" });
 }
@@ -127,9 +133,32 @@ await page.waitForTimeout(plan.settle ?? 1200);
 
 const manifest = [];
 let index = 0;
-// Which page the GIF is of: the popup by default, or the page itself when
-// the extension's work shows up there.
-const shot = plan.capture === "site" && site ? site : page;
+// Which page the GIF is of. "site": the page, for an extension whose work
+// shows up there. "both": the page with the popup laid over it, which is what
+// the user is actually looking at when they click something in a toolbar
+// popup, and the only honest framing for an extension that changes the page it
+// is opened over. Default: the popup alone.
+const both = plan.capture === "both" && site && page !== site;
+const shot = (plan.capture === "site" || both) && site ? site : page;
+
+// Where the popup sits on the page, top-right with a margin, as Chrome hangs
+// it under the toolbar. Fixed for the whole run so the overlay does not move
+// between frames.
+// Screenshots come out at deviceScaleFactor, but boundingBox() answers in CSS
+// pixels. compose.py works on the image, so every coordinate handed to it is
+// multiplied up here rather than left for it to guess at.
+const scale = plan.scale ?? 2;
+const margin = plan.overlayMargin ?? 16;
+const overlayAt = both
+  ? [((plan.width ?? 1280) - (plan.popupWidth ?? 400) - margin) * scale, margin * scale]
+  : null;
+if (both) {
+  await page.setViewportSize({
+    width: plan.popupWidth ?? 400,
+    height: plan.popupHeight ?? 600,
+  });
+}
+
 for (const step of plan.steps) {
   if (shot.isClosed()) { console.log("  page closed, stopping"); break; }
   const act = step.on === "site" && site ? site : page;
@@ -142,16 +171,30 @@ for (const step of plan.steps) {
   const png = `${String(index).padStart(2, "0")}-${step.name}.png`;
   await shot.screenshot({ path: join(out, png) });
 
+  // The popup is shot separately and pasted on by compose.py, because the two
+  // live in different tabs and no single screenshot can hold both.
+  let overlay = null;
+  if (both) {
+    overlay = `${String(index).padStart(2, "0")}-${step.name}.popup.png`;
+    await page.screenshot({ path: join(out, overlay) });
+  }
+
   let cursor = null;
   if (step.target) {
-    const where = step.targetOn === "site" && site ? site : shot;
+    // On the page itself the box is already in the frame being shot. In the
+    // popup it has to be shifted by wherever the overlay is pasted.
+    const onSite = step.targetOn === "site";
+    const where = onSite && site ? site : (both ? page : shot);
     const box = await where.locator(step.target).first().boundingBox().catch(() => null);
-    if (box) cursor = [Math.round(box.x + box.width / 2),
-                       Math.round(box.y + box.height / 2)];
+    if (box) {
+      const [dx, dy] = both && !onSite ? overlayAt : [0, 0];
+      cursor = [Math.round((box.x + box.width / 2) * scale) + dx,
+                Math.round((box.y + box.height / 2) * scale) + dy];
+    }
   }
-  manifest.push({ name: step.name, png, cursor,
+  manifest.push({ name: step.name, png, overlay, overlayAt, cursor, scale,
                   click: Boolean(step.click || step.fill), hold: step.hold ?? 10 });
-  console.log(`  ${png}${cursor ? ` @ ${cursor}` : ""}`);
+  console.log(`  ${png}${overlay ? " + popup" : ""}${cursor ? ` @ ${cursor}` : ""}`);
   index++;
 }
 
