@@ -113,8 +113,17 @@ def find(win, test):
 
 
 def icon_of(btn):
-    child = btn.get_first_child() if isinstance(btn, Gtk.Button) else None
-    return child.get_icon_name() if isinstance(child, Gtk.Image) else None
+    """The icon a button shows, however deeply it is wrapped.
+
+    A row button holds its icon inside a GtkFixed so it can be transformed,
+    so looking only at the button's own child finds nothing.
+    """
+    if not isinstance(btn, Gtk.Button):
+        return None
+    for child in walk(btn):
+        if isinstance(child, Gtk.Image):
+            return child.get_icon_name()
+    return None
 
 
 def ready(_a):
@@ -127,10 +136,62 @@ def ready(_a):
             row.set_subtitle("~/.local/share/scraps")
     layout(win)
 
-    def pin_button():
-        row = win.listbox.get_row_at_index(1)
-        return next(b for b in walk(row)
-                    if icon_of(b) == "dev.spark.scraps-pin-symbolic")
+    def row_button(index, icon):
+        row = win.listbox.get_row_at_index(index)
+        return next(b for b in walk(row) if icon_of(b) == icon)
+
+    def pin_button(index=1):
+        return row_button(index, "dev.spark.scraps-pin-symbolic")
+
+    def cross_button(index=1):
+        return row_button(index, "window-close-symbolic")
+
+    # The panel's animations are AdwTimedAnimations, and nothing drives one
+    # without a frame clock. Each is posed at the value wanted and shot, so
+    # the gif walks through the same positions the real thing eases over.
+    def pose(anim, value):
+        anim.set_value_from(value)
+        anim.set_value_to(value)
+        anim.play()
+        anim.skip()
+
+    def hover(get_button, t, lit=True):
+        """Put a row button's hover effect at t, with :hover styling to match.
+
+        Takes a getter rather than a button: the pin move rebuilds every row,
+        so a button looked up while the step list is being built would be a
+        dead one by the time the later steps run.
+        """
+        def do():
+            button = get_button()
+            pose(button.hover, t)
+            # The row's buttons only exist visually while the row is under the
+            # pointer, so the row is lit too, exactly as a real one would be.
+            row = button.get_ancestor(Gtk.ListBoxRow)
+            for widget in (button, row):
+                if widget is None:
+                    continue
+                if lit:
+                    widget.set_state_flags(Gtk.StateFlags.PRELIGHT, False)
+                else:
+                    widget.unset_state_flags(Gtk.StateFlags.PRELIGHT)
+        return do
+
+    def arriving(t):
+        """Put every arriving row part way through its move, for the pin step.
+
+        Set directly rather than through the animation. settle_row connects a
+        handler that puts the row back to whole when its animation ends, and
+        skipping to a pose counts as ending, so posing through the animation
+        is immediately undone. This mirrors what settle_row's own draw() does.
+        """
+        def do():
+            for row in win.all_rows():
+                if getattr(row, "arrival", None) is None:
+                    continue
+                row.set_opacity(t)
+                row.set_margin_start(round(sc.SC_MOVE_PX * (1 - t)))
+        return do
 
     def reset_button():
         return find(win, lambda w: isinstance(w, Gtk.Button)
@@ -155,9 +216,25 @@ def ready(_a):
         ("type-wl", lambda: win.search.set_text("wl"), None, 2),
         ("type-wlr", lambda: win.search.set_text("wlr"), None, 14),
         ("unsearch", lambda: win.search.set_text(""), None, 4),
-        ("to-pin", None, lambda: centre(win, pin_button()), 2),
+        # The pin swells under the pointer before it is pressed.
+        ("fx-to-pin", hover(pin_button, 0.0), lambda: centre(win, pin_button()), 3),
+        ("fx-pin-lit", hover(pin_button, 0.45), lambda: centre(win, pin_button()), 1),
+        ("fx-pin-big", hover(pin_button, 1.0), lambda: centre(win, pin_button()), 5),
+        # Pressed: the row moves to Pinned and fades up into its new place.
         ("pinned", lambda: win.toggle_pin(
-            [win.listbox.get_row_at_index(1).entry]), None, 14),
+            [win.listbox.get_row_at_index(1).entry]), None, 1),
+        ("fx-land-1", arriving(0.3), None, 1),
+        ("fx-land-2", arriving(0.6), None, 1),
+        ("fx-land-3", arriving(0.85), None, 1),
+        ("fx-landed", arriving(1.0), None, 12),
+        # The cross turns a quarter and goes red, then the pointer leaves it.
+        ("fx-to-x", hover(lambda: cross_button(3), 0.0),
+         lambda: centre(win, cross_button(3)), 3),
+        ("fx-x-turn", hover(lambda: cross_button(3), 0.5),
+         lambda: centre(win, cross_button(3)), 1),
+        ("fx-x-red", hover(lambda: cross_button(3), 1.0),
+         lambda: centre(win, cross_button(3)), 6),
+        ("fx-x-off", hover(lambda: cross_button(3), 0.0, lit=False), None, 2),
         ("to-clear", None, lambda: centre(win, win.clear_btn), 2),
         ("asked", lambda: win.ask("clear"), None, 16),
         ("to-cancel", None,
@@ -188,7 +265,8 @@ def ready(_a):
             fn()
         layout(win)
         entry = {"name": name, "hold": hold,
-                 "click": fn is not None and not name.startswith("type")}
+                 "click": fn is not None
+                 and not name.startswith(("type", "fx-"))}
         entry["cursor"] = target() if target else None
         GLib.timeout_add(150, grab, i, entry)
         return False
