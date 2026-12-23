@@ -52,7 +52,8 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 gi.require_version("Graphene", "1.0")
-from gi.repository import Gdk, Gio, GLib, Graphene, Gtk
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Graphene, Gtk
 
 sc.APP_ID = "dev.spark.scraps.shoot"
 app = sc.build_app(daemon=False)
@@ -72,8 +73,13 @@ def layout(win):
 def shot(win, name):
     w, h = layout(win)
     snap = Gtk.Snapshot.new()
-    bg = Gdk.RGBA()
-    bg.parse("#0b0b0d")
+    # The window's own background, as libadwaita resolves it. snapshot_child
+    # skips the window's background node, and hard-coding a colour here would
+    # silently go wrong the moment the app stops forcing its own palette.
+    ok, bg = win.get_style_context().lookup_color("window_bg_color")
+    if not ok:
+        bg = Gdk.RGBA()
+        bg.parse("#1d1d20")
     snap.append_color(bg, Graphene.Rect().init(0, 0, w, h))
     win.snapshot_child(win.get_first_child(), snap)
     node = snap.to_node()
@@ -115,11 +121,10 @@ def ready(_a):
     win = app.panel
     win.stack.set_transition_duration(0)
     win.confirm.set_transition_duration(0)
-    for label in walk(win):
-        if isinstance(label, Gtk.Label) and label.get_label().startswith(
-                "History lives in"):
-            label.set_label("History lives in ~/.local/share/scraps, "
-                            "readable only by you.")
+    # The history path is the demo's scratch directory; show the real one.
+    for row in walk(win):
+        if isinstance(row, Adw.ActionRow) and row.get_title() == "History file":
+            row.set_subtitle("~/.local/share/scraps")
     layout(win)
 
     def pin_button():
@@ -127,11 +132,20 @@ def ready(_a):
         return next(b for b in walk(row)
                     if icon_of(b) == "dev.spark.scraps-pin-symbolic")
 
-    def slider_at(index):
-        ok, rect = win.size_scale.compute_bounds(win)
-        pad = 14   # the trough stops short of the widget edge
-        x = rect.origin.x + pad + (rect.size.width - 2 * pad) * index / 4
-        return [round(x), round(rect.origin.y + rect.size.height * 0.33)]
+    def reset_button():
+        return find(win, lambda w: isinstance(w, Gtk.Button)
+                    and w.get_label() == "Restore defaults")
+
+    def scroll_settings_down():
+        """AdwPreferencesPage scrolls; the last group is below the fold on a
+        panel this size, so drive its adjustment rather than pointing the
+        cursor at something nobody can see."""
+        page = win.stack.get_child_by_name("settings")
+        sw = next((w for w in walk(page) if isinstance(w, Gtk.ScrolledWindow)), None)
+        if sw is None:
+            return
+        adj = sw.get_vadjustment()
+        adj.set_value(adj.get_upper() - adj.get_page_size())
 
     # (label, action, pointer target, frames to hold)
     steps = [
@@ -152,13 +166,13 @@ def ready(_a):
         ("cancelled", lambda: win.ask(None), None, 6),
         ("to-gear", None, lambda: centre(win, win.settings_btn), 2),
         ("settings", lambda: win.show_settings(True), None, 14),
-        ("to-slider", None, lambda: slider_at(2), 2),
-        ("slide-30", lambda: win.size_scale.set_value(3),
-         lambda: slider_at(3), 4),
-        ("slide-50", lambda: win.size_scale.set_value(4),
-         lambda: slider_at(4), 14),
-        ("to-reset", None,
-         lambda: centre(win, find(win, lambda w: icon_of(w) == "edit-undo-symbolic")), 2),
+        ("to-keep", None, lambda: centre(win, win.size_row, 0.88), 2),
+        ("keep-30", lambda: win.size_row.set_selected(3),
+         lambda: centre(win, win.size_row, 0.88), 4),
+        ("keep-50", lambda: win.size_row.set_selected(4),
+         lambda: centre(win, win.size_row, 0.88), 14),
+        ("scrolled", scroll_settings_down, None, 4),
+        ("to-reset", None, lambda: centre(win, reset_button()), 2),
         ("restored", lambda: win.restore_defaults(), None, 12),
         ("to-back", None, lambda: centre(win, win.settings_btn), 2),
         ("back", lambda: win.show_settings(False), None, 16),
