@@ -1,0 +1,193 @@
+"""Capture Scraps panel states plus the pointer target for each one."""
+import importlib.util, json, os, pathlib, shutil, sys, time
+from importlib.machinery import SourceFileLoader
+
+OUT = pathlib.Path(sys.argv[1])
+if OUT.exists():
+    shutil.rmtree(OUT)
+OUT.mkdir(parents=True)
+SCRATCH = OUT.parent / "home2"
+if SCRATCH.exists():
+    shutil.rmtree(SCRATCH)
+os.environ["GDK_BACKEND"] = "broadway"
+os.environ["BROADWAY_DISPLAY"] = ":5"
+os.environ["SCRAPS_NO_PASTE"] = "1"
+
+spec = importlib.util.spec_from_loader(
+    "sc", SourceFileLoader("sc", "/home/spark/projects/scraps/scraps"))
+sc = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(sc)
+
+sc.DATA = SCRATCH / "share"
+sc.IMG = sc.DATA / "img"
+sc.HIST = sc.DATA / "history.json"
+sc.LOCK = sc.DATA / "lock"
+sc.CONFIG_DIR = SCRATCH / "config"
+sc.CONFIG = sc.CONFIG_DIR / "config.json"
+sc._cfg_cache = sc._cfg_sig = None
+sc.IMG.mkdir(parents=True, exist_ok=True)
+sc.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+sc.CONFIG.write_text(json.dumps(sc.DEFAULTS), encoding="utf-8")
+
+now = time.time()
+sc.DATA.mkdir(parents=True, exist_ok=True)
+sc.HIST.write_text(json.dumps([
+    {"id": "a1", "kind": "text", "pinned": True, "ts": now - 40,
+     "text": "git rebase -i --autosquash origin/main"},
+    {"id": "b1", "kind": "text", "pinned": False, "ts": now - 120,
+     "text": "Watch mode requires a compositor that supports the wlroots "
+             "data-control protocol"},
+    {"id": "b2", "kind": "text", "pinned": False, "ts": now - 420,
+     "text": "ssh deploy@10.0.0.42 -p 2222"},
+    {"id": "b3", "kind": "text", "pinned": False, "ts": now - 900,
+     "text": "export GDK_BACKEND=x11"},
+    {"id": "b4", "kind": "text", "pinned": False, "ts": now - 3100,
+     "text": "https://github.com/muammar-yacoob/scraps"},
+    {"id": "b5", "kind": "text", "pinned": False, "ts": now - 7200,
+     "text": "sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 "
+             "wl-clipboard"},
+]), encoding="utf-8")
+
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("Graphene", "1.0")
+from gi.repository import Gdk, Gio, GLib, Graphene, Gtk
+
+sc.APP_ID = "dev.spark.scraps.shoot"
+app = sc.build_app(daemon=False)
+app.set_flags(Gio.ApplicationFlags.NON_UNIQUE)
+manifest = []
+
+
+def layout(win):
+    w, h = win.get_width(), win.get_height()
+    content = win.get_first_child()
+    content.measure(Gtk.Orientation.HORIZONTAL, -1)
+    content.measure(Gtk.Orientation.VERTICAL, w)
+    content.allocate(w, h, -1, None)
+    return w, h
+
+
+def shot(win, name):
+    w, h = layout(win)
+    snap = Gtk.Snapshot.new()
+    bg = Gdk.RGBA()
+    bg.parse("#0b0b0d")
+    snap.append_color(bg, Graphene.Rect().init(0, 0, w, h))
+    win.snapshot_child(win.get_first_child(), snap)
+    node = snap.to_node()
+    if node is None:
+        print(f"!! {name}: empty")
+        return None
+    tex = win.get_native().get_renderer().render_texture(node, None)
+    path = OUT / f"{name}.png"
+    tex.save_to_png(str(path))
+    return path.name
+
+
+def centre(win, widget, fx=0.5, fy=0.5):
+    ok, rect = widget.compute_bounds(win)
+    if not ok:
+        return None
+    return [round(rect.origin.x + rect.size.width * fx),
+            round(rect.origin.y + rect.size.height * fy)]
+
+
+def walk(widget):
+    child = widget.get_first_child()
+    while child is not None:
+        yield child
+        yield from walk(child)
+        child = child.get_next_sibling()
+
+
+def find(win, test):
+    return next((w for w in walk(win) if test(w)), None)
+
+
+def icon_of(btn):
+    child = btn.get_first_child() if isinstance(btn, Gtk.Button) else None
+    return child.get_icon_name() if isinstance(child, Gtk.Image) else None
+
+
+def ready(_a):
+    win = app.panel
+    win.stack.set_transition_duration(0)
+    win.confirm.set_transition_duration(0)
+    for label in walk(win):
+        if isinstance(label, Gtk.Label) and label.get_label().startswith(
+                "History lives in"):
+            label.set_label("History lives in ~/.local/share/scraps, "
+                            "readable only by you.")
+    layout(win)
+
+    def pin_button():
+        row = win.listbox.get_row_at_index(1)
+        return next(b for b in walk(row)
+                    if icon_of(b) == "dev.spark.scraps-pin-symbolic")
+
+    def slider_at(index):
+        ok, rect = win.size_scale.compute_bounds(win)
+        pad = 14   # the trough stops short of the widget edge
+        x = rect.origin.x + pad + (rect.size.width - 2 * pad) * index / 4
+        return [round(x), round(rect.origin.y + rect.size.height * 0.33)]
+
+    # (label, action, pointer target, frames to hold)
+    steps = [
+        ("open", None, None, 10),
+        ("search", None, lambda: centre(win, win.search), 2),
+        ("type-w", lambda: win.search.set_text("w"), None, 2),
+        ("type-wl", lambda: win.search.set_text("wl"), None, 2),
+        ("type-wlr", lambda: win.search.set_text("wlr"), None, 14),
+        ("unsearch", lambda: win.search.set_text(""), None, 4),
+        ("to-pin", None, lambda: centre(win, pin_button()), 2),
+        ("pinned", lambda: win.toggle_pin(
+            [win.listbox.get_row_at_index(1).entry]), None, 14),
+        ("to-clear", None, lambda: centre(win, win.clear_btn), 2),
+        ("asked", lambda: win.ask("clear"), None, 16),
+        ("to-cancel", None,
+         lambda: centre(win, find(win, lambda w: isinstance(w, Gtk.Button)
+                                  and w.get_label() == "Cancel")), 2),
+        ("cancelled", lambda: win.ask(None), None, 6),
+        ("to-gear", None, lambda: centre(win, win.settings_btn), 2),
+        ("settings", lambda: win.show_settings(True), None, 14),
+        ("to-slider", None, lambda: slider_at(2), 2),
+        ("slide-30", lambda: win.size_scale.set_value(3),
+         lambda: slider_at(3), 4),
+        ("slide-50", lambda: win.size_scale.set_value(4),
+         lambda: slider_at(4), 14),
+        ("to-reset", None,
+         lambda: centre(win, find(win, lambda w: icon_of(w) == "edit-undo-symbolic")), 2),
+        ("restored", lambda: win.restore_defaults(), None, 12),
+        ("to-back", None, lambda: centre(win, win.settings_btn), 2),
+        ("back", lambda: win.show_settings(False), None, 16),
+    ]
+
+    def step(i=0):
+        if i >= len(steps):
+            (OUT / "manifest.json").write_text(json.dumps(manifest, indent=1))
+            app.quit()
+            return False
+        name, fn, target, hold = steps[i]
+        if fn:
+            fn()
+        layout(win)
+        entry = {"name": name, "hold": hold,
+                 "click": fn is not None and not name.startswith("type")}
+        entry["cursor"] = target() if target else None
+        GLib.timeout_add(150, grab, i, entry)
+        return False
+
+    def grab(i, entry):
+        entry["png"] = shot(win, f"{i:02d}-{entry['name']}")
+        manifest.append(entry)
+        GLib.timeout_add(20, step, i + 1)
+        return False
+
+    GLib.timeout_add(400, step)
+
+
+app.connect_after("activate", ready)
+app.run([])
+print(f"{len(manifest)} states")

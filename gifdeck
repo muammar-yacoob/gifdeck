@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""gifdeck — turn a real terminal session into a GIF.
+
+Runs each command for real, records what it printed, and draws the session
+frame by frame: typed input, output appearing, a blinking caret. No screen
+recording, so it works headless and never touches the desktop.
+
+    gifdeck tape.json out.gif
+
+A tape is JSON:
+
+    {"cols": 88, "rows": 22, "font_size": 20, "prompt": "~ $ ",
+     "cwd": "/path/to/repo",
+     "steps": [{"cmd": "ls -l", "pause": 1.5},
+               {"text": "# just printed, never run"},
+               {"wait": 1.0}]}
+"""
+import json, os, re, shutil, subprocess, sys, tempfile, pathlib
+from PIL import Image, ImageDraw, ImageFont
+
+FPS = 25
+FONTS = ("/usr/share/fonts/truetype/firacode/FiraCode-Regular.ttf",
+         "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf")
+BOLD = ("/usr/share/fonts/truetype/firacode/FiraCode-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf")
+
+THEME = {
+    "bg": "#11111b", "fg": "#cdd6f4", "dim": "#6c7086", "caret": "#f5e0dc",
+    "prompt": "#89b4fa",
+    0: "#45475a", 1: "#f38ba8", 2: "#a6e3a1", 3: "#f9e2af",
+    4: "#89b4fa", 5: "#cba6f7", 6: "#94e2d5", 7: "#bac2de",
+}
+SGR = re.compile(r"\x1b\[([0-9;]*)m")
+# every escape but SGR (which ends in m) is dropped
+OTHER_ESC = re.compile(r"\x1b\[[0-9;?]*[A-LN-Za-ln-z]|\x1b\][^\x07]*\x07|\r")
+
+
+def first(paths):
+    return next((p for p in paths if os.path.exists(p)), None)
+
+
+def spans(line):
+    """Split one line into (text, colour, bold) runs, reading SGR codes."""
+    out, colour, bold, pos = [], THEME["fg"], False, 0
+    for m in SGR.finditer(line):
+        if m.start() > pos:
+            out.append((line[pos:m.start()], colour, bold))
+        for code in (m.group(1) or "0").split(";"):
+            code = int(code or 0)
+            if code == 0:
+                colour, bold = THEME["fg"], False
+            elif code == 1:
+                bold = True
+            elif code == 2:
+                colour = THEME["dim"]
+            elif 30 <= code <= 37:
+                colour = THEME[code - 30]
+            elif 90 <= code <= 97:
+                colour = THEME[code - 90]
+            elif code == 39:
+                colour = THEME["fg"]
+        pos = m.end()
+    if pos < len(line):
+        out.append((line[pos:], colour, bold))
+    return out
+
+
+class Session:
+    def __init__(self, tape):
+        self.cols = tape.get("cols", 88)
+        self.rows = tape.get("rows", 22)
+        size = tape.get("font_size", 20)
+        self.font = ImageFont.truetype(first(FONTS), size)
+        self.bold = ImageFont.truetype(first(BOLD) or first(FONTS), size)
+        self.cw = self.font.getlength("M")
+        self.lh = round(size * 1.45)
+        self.pad = tape.get("padding", 18)
+        self.W = round(self.cw * self.cols) + self.pad * 2
+        self.H = self.lh * self.rows + self.pad * 2
+        self.lines = []          # finished lines, as raw text with SGR
+        self.frames = []
+
+    def draw(self, pending="", caret=True):
+        img = Image.new("RGB", (self.W, self.H), THEME["bg"])
+        d = ImageDraw.Draw(img)
+        shown = self.lines + ([pending] if pending or caret else [])
+        shown = shown[-self.rows:]
+        for row, line in enumerate(shown):
+            x, y = self.pad, self.pad + row * self.lh
+            for text, colour, bold in spans(line):
+                d.text((x, y), text, font=self.bold if bold else self.font,
+                       fill=colour)
+                x += self.cw * len(text)
+            if caret and row == len(shown) - 1:
+                d.rectangle([x, y + 2, x + self.cw - 1, y + self.lh - 4],
+                            fill=THEME["caret"])
+        self.frames.append(img)
+
+    def hold(self, seconds, pending="", caret=True):
+        for _ in range(max(1, round(seconds * FPS))):
+            self.draw(pending, caret)
+
+    def blink(self, seconds, pending=""):
+        n = max(1, round(seconds * FPS))
+        for i in range(n):
+            self.draw(pending, caret=(i // 12) % 2 == 0)
+
+
+def run(tape, out):
+    s = Session(tape)
+    prompt = tape.get("prompt", "$ ")
+    cwd = tape.get("cwd") or os.getcwd()
+    s.blink(0.7)
+    for step in tape["steps"]:
+        if "wait" in step:
+            s.blink(step["wait"])
+            continue
+        if "text" in step:
+            s.lines.extend(str(step["text"]).split("\n"))
+            s.hold(step.get("pause", 0.8))
+            continue
+        cmd = step["cmd"]
+        typed = ""
+        for ch in cmd:                       # type it out
+            typed += ch
+            s.draw(prompt + typed)
+            s.draw(prompt + typed)           # ~12 chars a second
+        s.hold(0.45, prompt + typed)
+        s.lines.append(prompt + typed)
+        proc = subprocess.run(["bash", "-lc", cmd], cwd=cwd, text=True,
+                              capture_output=True, timeout=step.get("timeout", 120))
+        body = OTHER_ESC.sub("", (proc.stdout or "") + (proc.stderr or ""))
+        rows = [r for r in body.rstrip("\n").split("\n")]
+        if step.get("grep"):
+            keep = re.compile(step["grep"])
+            rows = [r for r in rows if keep.search(SGR.sub("", r))]
+        chunk = step.get("chunk", 2)
+        for i in range(0, len(rows), chunk):
+            s.lines.extend(rows[i:i + chunk])
+            s.draw("", caret=False)
+        s.blink(step.get("pause", 1.6))
+    s.blink(tape.get("tail", 1.4))
+
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="gifdeck-"))
+    for i, frame in enumerate(s.frames):
+        frame.save(tmp / f"{i:05d}.png")
+    # stats_mode=diff would build the palette from what moves between
+    # frames, which in a terminal is just the caret — keep the full image.
+    vf = ("split[a][b];[a]palettegen=max_colors=128[p];"
+          "[b][p]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle")
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-framerate", str(FPS),
+                    "-pattern_type", "glob", "-i", str(tmp / "*.png"),
+                    "-vf", vf, "-loop", "0", out], check=True)
+    shutil.rmtree(tmp, ignore_errors=True)
+    print(f"{out}  {len(s.frames)} frames  {s.W}x{s.H}  "
+          f"{len(s.frames) / FPS:.1f}s  {os.path.getsize(out) // 1024}K")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3:
+        sys.exit(__doc__)
+    run(json.loads(pathlib.Path(sys.argv[1]).read_text()), sys.argv[2])
