@@ -11,7 +11,7 @@
 //              {"name": "scan", "click": "#scan", "hold": 14},
 //              {"name": "typed", "fill": ["#q", "stripe"], "hold": 10}]}
 import { chromium } from "playwright-core";
-import { mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { mkdirSync, writeFileSync, rmSync, cpSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createHash } from "node:crypto";
 
@@ -20,10 +20,26 @@ const out = resolve(process.argv[3]);
 rmSync(out, { recursive: true, force: true });
 mkdirSync(out, { recursive: true });
 
-const ext = resolve(plan.extension);
+let ext = resolve(plan.extension);
+if (plan.grantAll) {
+  // Clicking the toolbar icon is what normally grants a popup access to the
+  // page under it, and automation cannot click it. Demo from a copy that
+  // holds the permission outright: everything the extension then computes is
+  // its real work on a real page.
+  const copy = join("/tmp", `gifdeck-ext-${Date.now()}`);
+  cpSync(ext, copy, { recursive: true });
+  const file = join(copy, "manifest.json");
+  const m = JSON.parse(readFileSync(file, "utf8"));
+  m.host_permissions = [...new Set([...(m.host_permissions ?? []), "<all_urls>"])];
+  m.permissions = [...new Set([...(m.permissions ?? []), "tabs"])];
+  writeFileSync(file, JSON.stringify(m, null, 2));
+  ext = copy;
+}
 const profile = join("/tmp", `gifdeck-profile-${Date.now()}`);
 const context = await chromium.launchPersistentContext(profile, {
-  channel: "chrome",
+  // Branded Chrome dropped --load-extension; Playwright's own Chromium build
+  // still honours it.
+  executablePath: process.env.GIFDECK_CHROME || undefined,
   // Playwright's own headless flag disables extensions; ask Chrome for its
   // new headless mode directly instead.
   headless: false,
@@ -62,26 +78,74 @@ let id = worker ? new URL(worker.url()).host : fallback;
 }
 console.log("extension id", id);
 
-const page = await context.newPage();
-await page.goto(`chrome-extension://${id}/${plan.page ?? "popup.html"}`,
-                { waitUntil: "domcontentloaded" });
+// A popup asks for the active tab of its own window, which in a plain tab is
+// itself. Open the real page first, focus it, then reload the popup: the
+// query then finds the page, and the screenshot still comes from the popup.
+let site = null;
+if (plan.site) {
+  site = await context.newPage();
+  await site.goto(plan.site, { waitUntil: "domcontentloaded" }).catch(
+    (e) => console.log(`  site load: ${e.message.split("\n")[0]}`));
+}
+
+// page: null in the plan means the extension has no popup to open and the
+// demo is the page itself.
+const page = plan.page === null ? site : await context.newPage();
+if (site && page !== site) {
+  // A real toolbar popup runs over the page you were looking at. Opened as a
+  // tab it is its own active tab, so point the lookup at the real page; every
+  // scan after that runs against that page for real.
+  await page.addInitScript(() => {
+    const real = chrome.tabs.query.bind(chrome.tabs);
+    chrome.tabs.query = async (info) => {
+      const all = await real({});
+      const self = await chrome.tabs.getCurrent();
+      const web = all.find((t) => /^https?:/.test(t.url || ""))
+        ?? all.find((t) => t.id !== self?.id);
+      return web ? [web] : real(info);
+    };
+  });
+}
+if (page !== site) {
+  await page.goto(`chrome-extension://${id}/${plan.page ?? "popup.html"}`,
+                  { waitUntil: "domcontentloaded" });
+}
+if (plan.storage) {
+  // Seed the extension's own storage so the popup has something to render.
+  // What it then draws is its real UI over that data.
+  await page.evaluate((data) => chrome.storage.local.set(data), plan.storage);
+}
+// Some popups refresh from a backend on open and fall back to a signed-out
+// view. With offline set, the cached state they were seeded with is what
+// stays on screen.
+if (plan.offline) await context.setOffline(true);
+if ((site || plan.storage) && page !== site) {
+  if (site) await site.bringToFront();
+  await page.reload({ waitUntil: "domcontentloaded" });
+}
 await page.waitForTimeout(plan.settle ?? 1200);
 
 const manifest = [];
 let index = 0;
+// Which page the GIF is of: the popup by default, or the page itself when
+// the extension's work shows up there.
+const shot = plan.capture === "site" && site ? site : page;
 for (const step of plan.steps) {
-  if (step.click) await page.click(step.click, { timeout: 5000 }).catch(
+  if (shot.isClosed()) { console.log("  page closed, stopping"); break; }
+  const act = step.on === "site" && site ? site : page;
+  if (step.click) await act.click(step.click, { timeout: 5000 }).catch(
     (e) => console.log(`  skip click ${step.click}: ${e.message.split("\n")[0]}`));
-  if (step.fill) await page.fill(step.fill[0], step.fill[1]).catch(() => {});
-  if (step.eval) await page.evaluate(step.eval).catch(() => {});
-  await page.waitForTimeout(step.wait ?? 700);
+  if (step.fill) await act.fill(step.fill[0], step.fill[1]).catch(() => {});
+  if (step.eval) await act.evaluate(step.eval).catch(() => {});
+  await shot.waitForTimeout(step.wait ?? 700);
 
   const png = `${String(index).padStart(2, "0")}-${step.name}.png`;
-  await page.screenshot({ path: join(out, png) });
+  await shot.screenshot({ path: join(out, png) });
 
   let cursor = null;
   if (step.target) {
-    const box = await page.locator(step.target).first().boundingBox().catch(() => null);
+    const where = step.targetOn === "site" && site ? site : shot;
+    const box = await where.locator(step.target).first().boundingBox().catch(() => null);
     if (box) cursor = [Math.round(box.x + box.width / 2),
                        Math.round(box.y + box.height / 2)];
   }
