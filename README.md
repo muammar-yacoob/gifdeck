@@ -196,5 +196,5 @@ Devs run on [coffee][coffee-link] ☕<br>
 
 ---
 <div align="center">
-<sub>Released under the <a href="./LICENSE">MIT License</a> · <a href="https://spark-games.co.uk">spark-games.co.uk</a></sub>
+<sub>Released under the <a href="./LICENSE">MIT License</a> · <a href="https://spark-apps.co">spark-apps.co</a></sub>
 </div>
